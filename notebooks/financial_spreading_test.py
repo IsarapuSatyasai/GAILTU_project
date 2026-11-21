@@ -21,7 +21,8 @@
 
 # COMMAND ----------
 
-dbutils.library.restartPython()
+# MAGIC %pip install faiss-cpu
+# MAGIC dbutils.library.restartPython()
 
 # COMMAND ----------
 
