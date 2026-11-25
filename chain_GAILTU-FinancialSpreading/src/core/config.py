@@ -47,7 +47,8 @@ class Settings:
 
     # --- Azure OpenAI ---
     openai_api_key: str = ""
-    azure_openai_deployment: str = "gpt-5.6-luna"
+    azure_openai_deployment: str = "gpt-5.4" # For Model_B (RAG)
+    # azure_openai_deployment: str = "gpt-5.6-luna" # For Model_A (only LLM extraction)
     azure_openai_api_version: str = "2024-10-21"
 
     # --- LLM parameters ---
@@ -56,14 +57,20 @@ class Settings:
     llm_seed: int = 1234
 
     # --- RAG settings ---
+    rag_llm_model: str = "gpt-5.4"
     rag_embedding_model: str = "text-embedding-3-large"
     rag_sentence_window_size: int = 5
     rag_similarity_top_k: int = 20
     rag_rerank_top_n: int = 10
     rag_rerank_model: str = "cross-encoder/ms-marco-MiniLM-L-2-v2"
+    rag_rerank_enabled: bool = True
     rag_source_key: str = "pdf_source"
     rag_pdf_loader_type: str = "PyMuPDFLoader"
     rag_remove_duplicate_chunks: bool = True
+    rag_chunk_size: int = 1500
+    rag_chunk_overlap: int = 150
+    rag_batch_size: int = 3
+    rag_page_char_limit: int = 2500
 
     # --- Page selection ---
     first_n_pages = 5
@@ -99,7 +106,6 @@ class Settings:
             'comment': 'Output location for storing annual reports for each country'
         },   
     ]
-                                                          
+                                                         
 def get_settings() -> Settings:
     return Settings()
-

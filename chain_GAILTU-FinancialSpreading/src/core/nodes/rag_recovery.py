@@ -2,9 +2,8 @@
 
 Builds a temporary in-memory Chroma index from the pages already chosen
 by the upstream selection step. For every metric that is still missing,
-it retrieves the most relevant chunks and asks the model to fill the
-value for each year present in the document. The index is discarded
-when the node finishes.
+it retrieves the most relevant chunks (optionally reranked) and asks the
+model to fill the value for each year present in the document.
 """
 
 from typing import Any, Dict, List, Optional
@@ -18,12 +17,16 @@ from langchain_community.vectorstores import Chroma
 from langchain_openai import AzureOpenAIEmbeddings
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.documents import Document
+from sentence_transformers import CrossEncoder
 
 from custom_lcel_components.llm import create_llm
 from graph.graph_state import FinancialGraphState
 from config import get_settings
-from prompts.system_prompt import SYSTEM_PROMPT
 from prompts.user_prompt import get_user_prompt
+from prompts.rag_recovery_prompt import (
+    RAG_RECOVERY_SYSTEM_PROMPT,
+    build_rag_recovery_user_prompt,
+)
 from models import MultiYearExtractionResponse
 
 logger = logging.getLogger(__name__)
@@ -43,6 +46,7 @@ SYNONYM_MAP = {
     "Salaries": "wages and salaries staff costs",
 }
 
+
 def _is_na(answer: Dict[str, Any]) -> bool:
     val = str(answer.get("answer", "")).strip().upper()
     try:
@@ -51,15 +55,15 @@ def _is_na(answer: Dict[str, Any]) -> bool:
         conf = 0.0
     return val in ("N/A", "NA", "", "NONE") or conf == 0.0
 
+
 def _build_inmemory_index(
     selected_pages: List[Dict[str, Any]],
     embedding_model: AzureOpenAIEmbeddings,
-    chunk_size: int = 1500,
-    chunk_overlap: int = 150,
+    chunk_size: int,
+    chunk_overlap: int,
+    page_char_limit: int,
 ) -> Optional[Chroma]:
     docs = []
-    page_limit = 2500
-
     recursive_splitter = RecursiveCharacterTextSplitter(
         chunk_size=chunk_size,
         chunk_overlap=chunk_overlap,
@@ -73,7 +77,7 @@ def _build_inmemory_index(
         page_no = page.get("page_number") or page.get("page") or -1
         meta = {"page_number": page_no}
 
-        if len(text) <= page_limit:
+        if len(text) <= page_char_limit:
             docs.append(Document(page_content=text, metadata=meta))
         else:
             splits = recursive_splitter.create_documents([text], metadatas=[meta])
@@ -85,6 +89,21 @@ def _build_inmemory_index(
 
     logger.info(f"Building in-memory Chroma index from {len(docs)} chunks")
     return Chroma.from_documents(docs, embedding_model)
+
+
+def _rerank(docs: List[Document], query: str, model_name: str, top_n: int) -> List[Document]:
+    if not docs:
+        return docs
+    try:
+        model = CrossEncoder(model_name)
+        pairs = [(query, d.page_content) for d in docs]
+        scores = model.predict(pairs)
+        scored = sorted(zip(docs, scores), key=lambda x: x[1], reverse=True)
+        return [d for d, _ in scored[:top_n]]
+    except Exception as exc:
+        logger.warning(f"Reranking failed, falling back to original order: {exc}")
+        return docs[:top_n]
+
 
 def _update_answer_for_year(
     answers_by_year: Dict[Any, List[Dict[str, Any]]],
@@ -104,11 +123,12 @@ def _update_answer_for_year(
             item["answer"] = new_answer
             item["confidence"] = confidence
             item["source_fields"] = source_fields
-            item["source_text"] = source_text[:500]
+            item["source_text"] = (source_text or "")[:500]
             item["source_link"] = "RAG"
             item["page_number"] = page_number
             return True
     return False
+
 
 def rag_recovery(state: FinancialGraphState) -> dict:
     answers: List[Dict[str, Any]] = state.get("answers", [])
@@ -142,10 +162,14 @@ def rag_recovery(state: FinancialGraphState) -> dict:
     )
 
     settings = get_settings()
-    chunk_size = getattr(settings, "rag_chunk_size", 1500)
-    chunk_overlap = getattr(settings, "rag_chunk_overlap", 150)
-    top_k = getattr(settings, "rag_similarity_top_k", 10)
-    batch_size = getattr(settings, "rag_batch_size", 3)
+    chunk_size = settings.rag_chunk_size
+    chunk_overlap = settings.rag_chunk_overlap
+    top_k = settings.rag_similarity_top_k
+    batch_size = settings.rag_batch_size
+    page_char_limit = getattr(settings, "rag_page_char_limit", 2500)
+    do_rerank = getattr(settings, "rag_rerank_enabled", True)
+    rerank_top_n = settings.rag_rerank_top_n
+    rerank_model = settings.rag_rerank_model
 
     try:
         embedding_model = AzureOpenAIEmbeddings(
@@ -156,7 +180,7 @@ def rag_recovery(state: FinancialGraphState) -> dict:
             ),
         )
         vectorstore = _build_inmemory_index(
-            selected_pages, embedding_model, chunk_size, chunk_overlap
+            selected_pages, embedding_model, chunk_size, chunk_overlap, page_char_limit
         )
         if vectorstore is None:
             return {"errors": errors + ["rag_recovery: failed to build in-memory index"]}
@@ -167,7 +191,7 @@ def rag_recovery(state: FinancialGraphState) -> dict:
         return {"errors": errors + [f"Failed to build index: {exc}"]}
 
     llm = create_llm(
-        azure_deployment=settings.azure_openai_deployment,
+        azure_deployment=settings.rag_llm_model,
         top_p=settings.llm_top_p,
     )
     structured_llm = (
@@ -212,16 +236,6 @@ def rag_recovery(state: FinancialGraphState) -> dict:
                 query_parts.append(remarks)
 
         user_prompt = get_user_prompt(user_metrics)
-
-        year_instruction = (
-            f"You MUST return one answer object for EVERY year in this list: {years}. "
-            "Strictly follow the template instructions, remarks, and descriptions. "
-            "Search for synonyms and accounting equivalents of each variable before returning N/A. "
-            "If an equivalent line exists on the primary statements or notes, extract it for every year shown. "
-            "Include the page number where the value was found. "
-            "Do not omit any year."
-        )
-
         query = " ".join(query_parts)
 
         logger.info(
@@ -232,20 +246,18 @@ def rag_recovery(state: FinancialGraphState) -> dict:
 
         try:
             docs = retriever.invoke(query)
+            if do_rerank:
+                docs = _rerank(docs, query, rerank_model, rerank_top_n)
+
             context = "\n\n".join(
                 f"[Page {d.metadata.get('page_number', '?')}]\n{d.page_content}"
                 for d in docs
             )
 
             messages = [
-                SystemMessage(content=SYSTEM_PROMPT),
+                SystemMessage(content=RAG_RECOVERY_SYSTEM_PROMPT),
                 HumanMessage(
-                    content=(
-                        f"Please extract only the following missing variables:\n"
-                        f"{user_prompt}\n\n"
-                        f"{year_instruction}\n\n"
-                        f"Document context:\n{context}"
-                    )
+                    content=build_rag_recovery_user_prompt(user_prompt, years, context)
                 ),
             ]
 
@@ -287,7 +299,8 @@ def rag_recovery(state: FinancialGraphState) -> dict:
     elapsed = time.time() - start_time
     logger.info(
         f"rag_recovery finished: recovered {recovered} metric-year pairs "
-        f"in {elapsed:.1f}s (in-memory Chroma, batch size {batch_size}, k={top_k})"
+        f"in {elapsed:.1f}s (in-memory Chroma, batch size {batch_size}, "
+        f"k={top_k}, rerank={do_rerank})"
     )
 
     return {
