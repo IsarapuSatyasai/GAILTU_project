@@ -31,19 +31,18 @@ from models import MultiYearExtractionResponse
 
 logger = logging.getLogger(__name__)
 
+INCOME_STATEMENT_SHEET = "Income_Statement"
+
 SYNONYM_MAP = {
-    "Depreciation": "amortization and depreciation depreciation and amortisation depreciation",
-    "Amortisation": "amortization intangible assets amortisation",
-    "Other Labour Costs": "social securities and pension costs staff costs total labour costs employee benefit expense wages",
-    "Interest Received - cash": "interest income interest received interest income received",
-    "General Costs": "other operating expenses administrative expenses other expenses",
-    "Income from Other Finan Assets - cash": "finance income finance income received income from other financial assets",
-    "3rd Party Svc's (Sub-Contr Work)": "costs incurred from financial institutions",
-    "Accounts Receivable Trade": "trade and other receivables receivables from customers",
-    "Account Payable Trade": "trade and other payables trade payables",
-    "Deferred Taxes Asset": "deferred tax assets",
-    "Other Income": "other income/(expenses) other income",
-    "Salaries": "wages and salaries staff costs",
+    "Depreciation": "depreciation amortization and depreciation depreciation expense",
+    "Amortization": "amortization amortisation intangible assets amortization expense",
+    "Other Labour Costs": "other labour costs social securities and pension costs staff costs employee benefit expense",
+    "Income from Other Finan Assets - cash": "finance income income from other financial assets interest income",
+    "Income from Other Finan Assets- non-cash": "finance income other financial results",
+    "Interest Received - cash": "interest income interest received finance income",
+    "Interest Received - non-cash": "interest income non-cash",
+    "Interest Paid - cash": "interest expense interest paid finance costs",
+    "Interest Paid - non-cash": "interest expense non-cash",
 }
 
 
@@ -114,6 +113,7 @@ def _update_answer_for_year(
     source_fields: list,
     source_text: str,
     page_number: Any = -1,
+    rag_chunk: str = "",
 ) -> bool:
     year_list = answers_by_year.get(year)
     if not year_list:
@@ -123,9 +123,11 @@ def _update_answer_for_year(
             item["answer"] = new_answer
             item["confidence"] = confidence
             item["source_fields"] = source_fields
-            item["source_text"] = (source_text or "")[:500]
+            item["source_text"] = source_text or ""
             item["source_link"] = "RAG"
             item["page_number"] = page_number
+            item["rag_extracted"] = "Yes"
+            item["rag_chunk"] = rag_chunk or ""
             return True
     return False
 
@@ -149,15 +151,15 @@ def rag_recovery(state: FinancialGraphState) -> dict:
     na_items = []
     for year, year_answers in answers_by_year.items():
         for a in year_answers:
-            if _is_na(a):
+            if _is_na(a) and a.get("worksheet") == INCOME_STATEMENT_SHEET:
                 na_items.append((year, a))
 
     if not na_items:
-        logger.info("rag_recovery: no N/A metrics to recover")
+        logger.info("rag_recovery: no N/A Income Statement metrics to recover")
         return {"use_rag": False}
 
     logger.info(
-        f"rag_recovery: recovering {len(na_items)} N/A metric-year pairs "
+        f"rag_recovery: recovering {len(na_items)} N/A Income Statement metric-year pairs "
         f"from {len(selected_pages)} selected pages"
     )
 
@@ -165,7 +167,6 @@ def rag_recovery(state: FinancialGraphState) -> dict:
     chunk_size = settings.rag_chunk_size
     chunk_overlap = settings.rag_chunk_overlap
     top_k = settings.rag_similarity_top_k
-    batch_size = settings.rag_batch_size
     page_char_limit = getattr(settings, "rag_page_char_limit", 2500)
     do_rerank = getattr(settings, "rag_rerank_enabled", True)
     rerank_top_n = settings.rag_rerank_top_n
@@ -207,42 +208,33 @@ def rag_recovery(state: FinancialGraphState) -> dict:
     for year, item in na_items:
         by_var[item.get("variable")].append((year, item))
 
-    var_list = list(by_var.keys())
+    for var, year_items in by_var.items():
+        sample = year_items[0][1]
+        desc = metric_lookup.get(
+            (sample.get("worksheet"), var), {}
+        ).get("description") or ""
+        remarks = metric_lookup.get(
+            (sample.get("worksheet"), var), {}
+        ).get("remarks") or ""
 
-    for batch_idx, i in enumerate(range(0, len(var_list), batch_size)):
-        batch_vars = var_list[i : i + batch_size]
-
-        user_metrics = []
-        query_parts = []
-        for var in batch_vars:
-            sample = by_var[var][0][1]
-            desc = metric_lookup.get(
-                (sample.get("worksheet"), var), {}
-            ).get("description") or ""
-            remarks = metric_lookup.get(
-                (sample.get("worksheet"), var), {}
-            ).get("remarks") or ""
-            user_metrics.append({
-                "worksheet": sample.get("worksheet"),
-                "variable": var,
-                "description": desc,
-            })
-            query_parts.append(var)
-            if var in SYNONYM_MAP:
-                query_parts.append(SYNONYM_MAP[var])
+        query_parts = [var]
+        if var in SYNONYM_MAP:
+            query_parts.append(SYNONYM_MAP[var])
+        else:
             if desc:
                 query_parts.append(desc)
             if remarks:
                 query_parts.append(remarks)
-
-        user_prompt = get_user_prompt(user_metrics)
         query = " ".join(query_parts)
 
-        logger.info(
-            f"rag_recovery: batch {batch_idx + 1}/"
-            f"{(len(var_list) + batch_size - 1) // batch_size} "
-            f"({len(batch_vars)} metrics)"
-        )
+        user_metrics = [{
+            "worksheet": sample.get("worksheet"),
+            "variable": var,
+            "description": desc,
+        }]
+        user_prompt = get_user_prompt(user_metrics)
+
+        logger.info(f"rag_recovery: retrieving for metric '{var}'")
 
         try:
             docs = retriever.invoke(query)
@@ -264,9 +256,9 @@ def rag_recovery(state: FinancialGraphState) -> dict:
             response: MultiYearExtractionResponse = structured_llm.invoke(messages)
 
             for match in response.answers:
-                var = match.variable
+                match_var = match.variable
                 year = getattr(match, "year", None)
-                if not var or year is None:
+                if not match_var or year is None:
                     continue
                 if (
                     match.answer
@@ -274,23 +266,24 @@ def rag_recovery(state: FinancialGraphState) -> dict:
                 ):
                     updated = _update_answer_for_year(
                         answers_by_year,
-                        var,
+                        match_var,
                         year,
                         str(match.answer).strip(),
                         match.confidence or 0.65,
                         match.source_fields or [],
                         match.source_text or "",
                         getattr(match, "page_number", -1),
+                        rag_chunk=context,
                     )
                     if updated:
                         recovered += 1
                         logger.info(
-                            f"  Recovered: {var} ({year}) → {str(match.answer)[:60]}"
+                            f"  Recovered: {match_var} ({year}) → {str(match.answer)[:60]}"
                         )
 
         except Exception as exc:
-            logger.warning(f"Batch {batch_idx + 1} failed: {exc}")
-            errors.append(f"rag_recovery batch {batch_idx + 1} error: {exc}")
+            logger.warning(f"Metric '{var}' failed: {exc}")
+            errors.append(f"rag_recovery metric '{var}' error: {exc}")
 
     latest = years[0] if years else None
     if latest is not None and latest in answers_by_year:
@@ -299,8 +292,7 @@ def rag_recovery(state: FinancialGraphState) -> dict:
     elapsed = time.time() - start_time
     logger.info(
         f"rag_recovery finished: recovered {recovered} metric-year pairs "
-        f"in {elapsed:.1f}s (in-memory Chroma, batch size {batch_size}, "
-        f"k={top_k}, rerank={do_rerank})"
+        f"in {elapsed:.1f}s (Income Statement only, per-metric, hybrid query, k={top_k}, rerank={do_rerank})"
     )
 
     return {

@@ -115,7 +115,7 @@ os.environ["AZURE_OPENAI_API_KEY"] = dbutils.secrets.get(scope="azure-key-vault-
 
 # COMMAND ----------
 
-from graph.graph_workflow import build_graph
+from graph.graph_workflow_model_B import build_graph
 
 graph = build_graph()
 print("LangGraph compiled successfully!")

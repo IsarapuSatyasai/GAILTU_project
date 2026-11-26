@@ -18,8 +18,6 @@ def _safe_text(val):
     return str(val)
 
 def create_excel_output(state: FinancialGraphState):
-    """Create Excel output using template-defined metrics."""
-
     excel_data = state.get("excel_data", [])
     answers = state.get("answers", [])
     output_path = state.get("output_path", "")
@@ -59,7 +57,7 @@ def create_excel_output(state: FinancialGraphState):
         worksheet = metric["worksheet"]
         variable = metric["variable"]
 
-        row = {"variable": variable, "Remarks": ""}
+        row = {"variable": variable}
 
         for year in years:
             year_answers = answers_by_year.get(year, [])
@@ -75,8 +73,8 @@ def create_excel_output(state: FinancialGraphState):
             row[f"{prefix}source_fields"] = _safe_source_fields(match.get("source_fields"))
             row[f"{prefix}formula"] = _safe_text(match.get("formula"))
             row[f"{prefix}source_link"] = _safe_text(match.get("source_link") or "N/A")
-            row[f"{prefix}source_heading"] = _safe_text(match.get("source_heading"))
-            row[f"{prefix}source_text"] = _safe_text(match.get("source_text"))
+            row[f"{prefix}RAG_extracted"] = match.get("rag_extracted", "No")
+            row[f"{prefix}rag_chunk"] = _safe_text(match.get("rag_chunk"))
 
         worksheet_dict.setdefault(worksheet, []).append(row)
 
@@ -85,7 +83,6 @@ def create_excel_output(state: FinancialGraphState):
         for worksheet, rows in worksheet_dict.items()
     }
 
-    # Page selection comparison sheet
     selected_numbers = {p.get("page_number") for p in state.get("selected_pages", [])}
     page_rows = []
     for page in state.get("pdf_pages", []):
