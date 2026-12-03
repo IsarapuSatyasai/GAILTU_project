@@ -48,7 +48,7 @@ class Settings:
     # --- Azure OpenAI ---
     openai_api_key: str = ""
     azure_openai_deployment: str = "gpt-5.4" # For Model_B (RAG)
-    # azure_openai_deployment: str = "gpt-5.6-luna" # For Model_A (only LLM extraction)
+    # azure_openai_deployment: str = "gpt-6-luna" # For Model_A (only LLM extraction)
     azure_openai_api_version: str = "2024-10-21"
 
     # --- LLM parameters ---
@@ -60,7 +60,7 @@ class Settings:
     rag_llm_model: str = "gpt-5.4"
     rag_embedding_model: str = "text-embedding-3-large"
     rag_sentence_window_size: int = 5
-    rag_similarity_top_k: int = 20
+    rag_similarity_top_k: int = 8
     rag_rerank_top_n: int = 10
     rag_rerank_model: str = "cross-encoder/ms-marco-MiniLM-L-2-v2"
     rag_rerank_enabled: bool = True

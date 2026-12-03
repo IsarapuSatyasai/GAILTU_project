@@ -115,14 +115,14 @@ os.environ["AZURE_OPENAI_API_KEY"] = dbutils.secrets.get(scope="azure-key-vault-
 
 # COMMAND ----------
 
-from graph.graph_workflow_model_B import build_graph
+from graph.graph_workflow import build_graph
 
 graph = build_graph()
 print("LangGraph compiled successfully!")
 
 # COMMAND ----------
 
-#PDF source needs to be in this format 'projects/FinancialSpreading/*.pdf'. This is required by ingest document function.
+# PDF source needs to be in this format 'projects/FinancialSpreading/*.pdf'. This is required by ingest document function.
 
 result = graph.invoke(
     {"excel_path": file_path, "pdf_source": pdf_source, "output_path": output_path, "pdf_file_name": pdf_file_name}
@@ -195,20 +195,3 @@ result_json = {
     for item in result['answers']
 }
 print(json.dumps(result_json, indent=2))
-
-# COMMAND ----------
-
-print("original answers:")
-print(result.get("original_answers"))
-
-print("\nrefined answers:")
-print(result.get("refined_answers"))
-
-# COMMAND ----------
-
-print("Years:", result.get("years"))
-print("Answers count:", len(result.get("answers", [])))
-print("Errors:", result.get("errors"))
-print("use_rag:", result.get("use_rag"))
-print("rag_collection_name:", result.get("rag_collection_name"))
-print("selected_pages:", len(result.get("selected_pages", [])))

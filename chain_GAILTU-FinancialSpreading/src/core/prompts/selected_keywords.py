@@ -2,6 +2,7 @@
 
 import re
 import unicodedata
+from functools import lru_cache
 
 
 FINANCIAL_TERMS = [
@@ -441,9 +442,18 @@ all_keywords = list(
 
 
 def normalize_text(text: str) -> str:
-    """Normalize text for case-insensitive phrase matching."""
+    """Normalize text for case-insensitive phrase matching.
 
-    text = unicodedata.normalize("NFKD", str(text).lower())
+    Cached: select_pages calls this for every page x metric x synonym,
+    so the same page text would otherwise be re-normalized millions of times.
+    """
+
+    return _normalize_text_cached(str(text))
+
+
+@lru_cache(maxsize=16384)
+def _normalize_text_cached(text: str) -> str:
+    text = unicodedata.normalize("NFKD", text.lower())
     text = "".join(
         char
         for char in text
@@ -464,13 +474,22 @@ def contains_phrase(text: str, phrase: str) -> bool:
     if not normalized_text or not normalized_phrase:
         return False
 
-    pattern = (
+    # Cheap substring pre-check; the regex only adds word-boundary checks.
+    if normalized_phrase not in normalized_text:
+        return False
+
+    return _phrase_pattern(normalized_phrase).search(normalized_text) is not None
+
+
+@lru_cache(maxsize=16384)
+def _phrase_pattern(normalized_phrase: str):
+    """Compile the whole-phrase pattern once per phrase."""
+
+    return re.compile(
         r"(?<!\w)"
         + re.escape(normalized_phrase)
         + r"(?!\w)"
     )
-
-    return re.search(pattern, normalized_text) is not None
 
 
 def matched_phrases(text: str, phrases: list) -> list:

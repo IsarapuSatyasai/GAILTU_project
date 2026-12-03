@@ -1,9 +1,8 @@
-"""Node: RAG recovery for N/A metrics.
+"""Node: RAG recovery for all metrics.
 
-Builds a temporary in-memory Chroma index from the pages already chosen
-by the upstream selection step. For every metric that is still missing,
-it retrieves the most relevant chunks (optionally reranked) and asks the
-model to fill the value for each year present in the document.
+Builds a temporary in-memory Chroma index from the selected pages.
+Extracts every non-formula metric. Starts all answers as N/A and
+overwrites only when validation passes and a clear value is found.
 """
 
 from typing import Any, Dict, List, Optional
@@ -18,6 +17,7 @@ from langchain_openai import AzureOpenAIEmbeddings
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.documents import Document
 from sentence_transformers import CrossEncoder
+from pydantic import BaseModel
 
 from custom_lcel_components.llm import create_llm
 from graph.graph_state import FinancialGraphState
@@ -25,26 +25,17 @@ from config import get_settings
 from prompts.user_prompt import get_user_prompt
 from prompts.rag_recovery_prompt import (
     RAG_RECOVERY_SYSTEM_PROMPT,
+    RAG_VALIDATION_SYSTEM_PROMPT,
     build_rag_recovery_user_prompt,
+    build_validation_prompt,
 )
 from models import MultiYearExtractionResponse
 
 logger = logging.getLogger(__name__)
 
-INCOME_STATEMENT_SHEET = "Income_Statement"
-
-SYNONYM_MAP = {
-    "Depreciation": "depreciation amortization and depreciation depreciation expense",
-    "Amortization": "amortization amortisation intangible assets amortization expense",
-    "Other Labour Costs": "other labour costs social securities and pension costs staff costs employee benefit expense",
-    "Income from Other Finan Assets - cash": "finance income income from other financial assets interest income",
-    "Income from Other Finan Assets- non-cash": "finance income other financial results",
-    "Interest Received - cash": "interest income interest received finance income",
-    "Interest Received - non-cash": "interest income non-cash",
-    "Interest Paid - cash": "interest expense interest paid finance costs",
-    "Interest Paid - non-cash": "interest expense non-cash",
-}
-
+class ValidationResponse(BaseModel):
+    supported: bool
+    reason: str
 
 def _is_na(answer: Dict[str, Any]) -> bool:
     val = str(answer.get("answer", "")).strip().upper()
@@ -54,6 +45,9 @@ def _is_na(answer: Dict[str, Any]) -> bool:
         conf = 0.0
     return val in ("N/A", "NA", "", "NONE") or conf == 0.0
 
+def _has_formula(metric_meta: Dict[str, Any]) -> bool:
+    formula = metric_meta.get("formula")
+    return formula is not None and str(formula).strip() not in ("", "None", "null")
 
 def _build_inmemory_index(
     selected_pages: List[Dict[str, Any]],
@@ -68,27 +62,20 @@ def _build_inmemory_index(
         chunk_overlap=chunk_overlap,
         separators=["\n\n", "\n", ". ", " ", ""],
     )
-
     for page in selected_pages:
         text = page.get("text") or page.get("content") or ""
         if not text.strip():
             continue
         page_no = page.get("page_number") or page.get("page") or -1
         meta = {"page_number": page_no}
-
         if len(text) <= page_char_limit:
             docs.append(Document(page_content=text, metadata=meta))
         else:
             splits = recursive_splitter.create_documents([text], metadatas=[meta])
             docs.extend(splits)
-
     if not docs:
-        logger.warning("rag_recovery: no text found in selected_pages")
         return None
-
-    logger.info(f"Building in-memory Chroma index from {len(docs)} chunks")
     return Chroma.from_documents(docs, embedding_model)
-
 
 def _rerank(docs: List[Document], query: str, model_name: str, top_n: int) -> List[Document]:
     if not docs:
@@ -97,71 +84,64 @@ def _rerank(docs: List[Document], query: str, model_name: str, top_n: int) -> Li
         model = CrossEncoder(model_name)
         pairs = [(query, d.page_content) for d in docs]
         scores = model.predict(pairs)
-        scored = sorted(zip(docs, scores), key=lambda x: x[1], reverse=True)
+        scored = list(zip(docs, scores))
+        scored.sort(
+            key=lambda x: (float(x[1]), x[0].metadata.get("page_number", 0)),
+            reverse=True
+        )
         return [d for d, _ in scored[:top_n]]
-    except Exception as exc:
-        logger.warning(f"Reranking failed, falling back to original order: {exc}")
-        return docs[:top_n]
+    except Exception:
+        return sorted(
+            docs,
+            key=lambda d: d.metadata.get("page_number", 0),
+            reverse=True
+        )[:top_n]
 
-
-def _update_answer_for_year(
-    answers_by_year: Dict[Any, List[Dict[str, Any]]],
-    variable: str,
-    year: Any,
-    new_answer: str,
-    confidence: float,
-    source_fields: list,
-    source_text: str,
-    page_number: Any = -1,
-    rag_chunk: str = "",
-) -> bool:
-    year_list = answers_by_year.get(year)
-    if not year_list:
-        return False
-    for item in year_list:
-        if item.get("variable") == variable and _is_na(item):
-            item["answer"] = new_answer
-            item["confidence"] = confidence
-            item["source_fields"] = source_fields
-            item["source_text"] = source_text or ""
-            item["source_link"] = "RAG"
-            item["page_number"] = page_number
-            item["rag_extracted"] = "Yes"
-            item["rag_chunk"] = rag_chunk or ""
-            return True
-    return False
-
+def _normalize_value(val: str) -> str:
+    return "".join(c for c in str(val) if c.isdigit() or c in ".,-()")
 
 def rag_recovery(state: FinancialGraphState) -> dict:
-    answers: List[Dict[str, Any]] = state.get("answers", [])
-    answers_by_year: Dict[Any, List[Dict[str, Any]]] = state.get("answers_by_year", {})
     excel_data = state.get("excel_data", [])
     selected_pages = state.get("selected_pages", [])
     errors = list(state.get("errors", []))
 
-    if not answers:
-        return {"errors": errors + ["rag_recovery skipped: no answers"]}
+    selected_pages = sorted(
+        selected_pages,
+        key=lambda p: p.get("page_number", 0),
+        reverse=True
+    )
+
     if not selected_pages:
         return {"errors": errors + ["rag_recovery skipped: no selected_pages"]}
 
-    metric_lookup = {
-        (m.get("worksheet"), m.get("variable")): m for m in excel_data
-    }
+    years = state.get("years") or [None]
 
-    na_items = []
-    for year, year_answers in answers_by_year.items():
-        for a in year_answers:
-            if _is_na(a) and a.get("worksheet") == INCOME_STATEMENT_SHEET:
-                na_items.append((year, a))
+    answers_by_year = {}
+    for year in years:
+        answers_by_year[year] = [
+            {
+                "worksheet": m.get("worksheet"),
+                "variable": m.get("variable"),
+                "answer": "N/A",
+                "confidence": 0.0,
+                "page_number": -1,
+                "source_fields": [],
+                "formula": m.get("formula"),
+                "source_heading": None,
+                "source_text": None,
+            }
+            for m in excel_data
+        ]
 
-    if not na_items:
-        logger.info("rag_recovery: no N/A Income Statement metrics to recover")
-        return {"use_rag": False}
+    to_extract = [m for m in excel_data if not _has_formula(m)]
 
-    logger.info(
-        f"rag_recovery: recovering {len(na_items)} N/A Income Statement metric-year pairs "
-        f"from {len(selected_pages)} selected pages"
-    )
+    if not to_extract:
+        latest = years[0] if years else None
+        return {
+            "answers": answers_by_year.get(latest, []),
+            "answers_by_year": answers_by_year,
+            "use_rag": False,
+        }
 
     settings = get_settings()
     chunk_size = settings.rag_chunk_size
@@ -184,11 +164,9 @@ def rag_recovery(state: FinancialGraphState) -> dict:
             selected_pages, embedding_model, chunk_size, chunk_overlap, page_char_limit
         )
         if vectorstore is None:
-            return {"errors": errors + ["rag_recovery: failed to build in-memory index"]}
-
+            return {"errors": errors + ["rag_recovery: failed to build index"]}
         retriever = vectorstore.as_retriever(search_kwargs={"k": top_k})
     except Exception as exc:
-        logger.exception("Failed to build in-memory index")
         return {"errors": errors + [f"Failed to build index: {exc}"]}
 
     llm = create_llm(
@@ -199,42 +177,28 @@ def rag_recovery(state: FinancialGraphState) -> dict:
         llm.with_structured_output(MultiYearExtractionResponse)
         .with_retry(wait_exponential_jitter=True, stop_after_attempt=3)
     )
+    validation_llm = (
+        llm.with_structured_output(ValidationResponse)
+        .with_retry(wait_exponential_jitter=True, stop_after_attempt=2)
+    )
 
-    recovered = 0
-    start_time = time.time()
-    years = state.get("years") or list(answers_by_year.keys())
+    assigned_values = defaultdict(set)
 
-    by_var = defaultdict(list)
-    for year, item in na_items:
-        by_var[item.get("variable")].append((year, item))
-
-    for var, year_items in by_var.items():
-        sample = year_items[0][1]
-        desc = metric_lookup.get(
-            (sample.get("worksheet"), var), {}
-        ).get("description") or ""
-        remarks = metric_lookup.get(
-            (sample.get("worksheet"), var), {}
-        ).get("remarks") or ""
-
+    for m in to_extract:
+        var = m.get("variable")
+        desc = m.get("description") or ""
         query_parts = [var]
-        if var in SYNONYM_MAP:
-            query_parts.append(SYNONYM_MAP[var])
-        else:
-            if desc:
-                query_parts.append(desc)
-            if remarks:
-                query_parts.append(remarks)
+        if desc:
+            query_parts.append(desc)
         query = " ".join(query_parts)
 
         user_metrics = [{
-            "worksheet": sample.get("worksheet"),
+            "worksheet": m.get("worksheet"),
             "variable": var,
             "description": desc,
+            "formula": m.get("formula"),
         }]
         user_prompt = get_user_prompt(user_metrics)
-
-        logger.info(f"rag_recovery: retrieving for metric '{var}'")
 
         try:
             docs = retriever.invoke(query)
@@ -246,58 +210,57 @@ def rag_recovery(state: FinancialGraphState) -> dict:
                 for d in docs
             )
 
+            val_messages = [
+                SystemMessage(content=RAG_VALIDATION_SYSTEM_PROMPT),
+                HumanMessage(content=build_validation_prompt(var, desc, context)),
+            ]
+            val_result = validation_llm.invoke(val_messages)
+            if not val_result.supported:
+                continue
+
             messages = [
                 SystemMessage(content=RAG_RECOVERY_SYSTEM_PROMPT),
-                HumanMessage(
-                    content=build_rag_recovery_user_prompt(user_prompt, years, context)
-                ),
+                HumanMessage(content=build_rag_recovery_user_prompt(user_prompt, years, context)),
             ]
-
-            response: MultiYearExtractionResponse = structured_llm.invoke(messages)
+            response = structured_llm.invoke(messages)
 
             for match in response.answers:
                 match_var = match.variable
-                year = getattr(match, "year", None)
-                if not match_var or year is None:
+                year = getattr(match, "year", None) or years[0]
+                if not match_var:
                     continue
-                if (
-                    match.answer
-                    and str(match.answer).strip().upper() not in ("N/A", "NA", "")
-                ):
-                    updated = _update_answer_for_year(
-                        answers_by_year,
-                        match_var,
-                        year,
-                        str(match.answer).strip(),
-                        match.confidence or 0.65,
-                        match.source_fields or [],
-                        match.source_text or "",
-                        getattr(match, "page_number", -1),
-                        rag_chunk=context,
-                    )
-                    if updated:
-                        recovered += 1
-                        logger.info(
-                            f"  Recovered: {match_var} ({year}) → {str(match.answer)[:60]}"
-                        )
+
+                raw_answer = str(match.answer or "").strip()
+                if raw_answer.upper() in ("N/A", "NA", ""):
+                    continue
+
+                norm_val = _normalize_value(raw_answer)
+                if norm_val and norm_val in assigned_values[year]:
+                    continue
+
+                for item in answers_by_year.get(year, []):
+                    if item.get("variable") == match_var and item.get("answer") == "N/A":
+                        item["answer"] = raw_answer
+                        item["confidence"] = match.confidence or 0.65
+                        item["source_fields"] = match.source_fields or []
+                        item["source_text"] = match.source_text or ""
+                        item["page_number"] = getattr(match, "page_number", -1)
+                        item["source_link"] = "RAG"
+                        item["rag_extracted"] = "Yes"
+                        if norm_val:
+                            assigned_values[year].add(norm_val)
+                        break
 
         except Exception as exc:
-            logger.warning(f"Metric '{var}' failed: {exc}")
             errors.append(f"rag_recovery metric '{var}' error: {exc}")
 
     latest = years[0] if years else None
-    if latest is not None and latest in answers_by_year:
-        answers = answers_by_year[latest]
-
-    elapsed = time.time() - start_time
-    logger.info(
-        f"rag_recovery finished: recovered {recovered} metric-year pairs "
-        f"in {elapsed:.1f}s (Income Statement only, per-metric, hybrid query, k={top_k}, rerank={do_rerank})"
-    )
+    answers = answers_by_year.get(latest, [])
 
     return {
         "answers": answers,
         "answers_by_year": answers_by_year,
+        "years": [y for y in years if y is not None],
         "errors": errors,
         "use_rag": True,
         "rag_collection_name": "in-memory-chroma",
